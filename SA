@@ -1,7 +1,7 @@
 --[[
-    Silent Aim - Mobile Optimized
+    Silent Aim - Mobile
+    FOV based - if player is in FOV when you shoot, bullet hits them
     Works with Xeno
-    No visual FOV circle needed for mobile
 ]]
 
 --// Services
@@ -14,44 +14,55 @@ local Players = game:GetService("Players")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
-local Connection = nil
-local Enabled = true
-
---// Prediction Data
-
-local PlayerData = {}
-local GRAVITY = workspace.Gravity
+local Connections = {}
 
 --// Settings
 
 local Settings = {
-    -- Silent aim settings
     Enabled = true,
-    LockPart = "Head",         -- Part to aim at
+    FOVRadius = 120,          -- Size of the silent aim FOV circle
+    LockPart = "Head",        -- Part to redirect bullets to
     TeamCheck = false,
     AliveCheck = true,
     WallCheck = false,
-    MaxDistance = 500,         -- Max stud range
+    MaxDistance = 1000,
 
-    -- Prediction settings
+    -- Prediction
     PredictionEnabled = true,
-    ProjectileSpeed = 300,     -- Match your weapon
+    ProjectileSpeed = 300,
     PredictionStrength = 1.0,
-
-    -- Mobile tap settings
-    -- Silent aim triggers on every shot automatically
-    -- no button needed
 }
 
---// Player Data Tracking
+--// FOV Circle Drawing
+
+local FOVCircle = Drawing.new("Circle")
+FOVCircle.Visible = true
+FOVCircle.Radius = Settings.FOVRadius
+FOVCircle.Color = Color3.fromRGB(255, 255, 255)
+FOVCircle.Thickness = 1.5
+FOVCircle.Filled = false
+FOVCircle.NumSides = 64
+FOVCircle.Transparency = 1
+
+local FOVCircleLocked = Drawing.new("Circle")
+FOVCircleLocked.Visible = true
+FOVCircleLocked.Radius = Settings.FOVRadius
+FOVCircleLocked.Color = Color3.fromRGB(255, 80, 80)
+FOVCircleLocked.Thickness = 1.5
+FOVCircleLocked.Filled = false
+FOVCircleLocked.NumSides = 64
+FOVCircleLocked.Transparency = 0
+
+--// Prediction System
+
+local PlayerData = {}
+local GRAVITY = workspace.Gravity
 
 local function GetOrCreateData(player)
     local id = tostring(player.UserId)
-
     if not PlayerData[id] then
         PlayerData[id] = {
             PositionHistory = {},
-            VelocityHistory = {},
             SmoothedHorizontalVel = Vector3.new(0, 0, 0),
             SmoothedVerticalVel = 0,
             IsAirborne = false,
@@ -60,12 +71,7 @@ local function GetOrCreateData(player)
             LastRawVelocity = Vector3.new(0, 0, 0),
         }
     end
-
     return PlayerData[id]
-end
-
-local function CleanData(player)
-    PlayerData[tostring(player.UserId)] = nil
 end
 
 local function UpdateData(player, character)
@@ -78,47 +84,26 @@ local function UpdateData(player, character)
 
     local currentPos = rootPart.Position
 
-    -- Position history
-    table.insert(data.PositionHistory, {
-        Position = currentPos,
-        Time = currentTime
-    })
+    table.insert(data.PositionHistory, {Position = currentPos, Time = currentTime})
+    if #data.PositionHistory > 8 then table.remove(data.PositionHistory, 1) end
 
-    if #data.PositionHistory > 8 then
-        table.remove(data.PositionHistory, 1)
-    end
-
-    -- Raw velocity
     local rawVelocity = Vector3.new(0, 0, 0)
-
     if #data.PositionHistory >= 2 then
         local prev = data.PositionHistory[#data.PositionHistory - 1]
         local curr = data.PositionHistory[#data.PositionHistory]
         local dt = curr.Time - prev.Time
-
         if dt > 0 then
             rawVelocity = (curr.Position - prev.Position) / dt
         end
     end
 
-    -- Velocity history
-    table.insert(data.VelocityHistory, {
-        Velocity = rawVelocity,
-        Time = currentTime
-    })
+    data.SmoothedHorizontalVel = data.SmoothedHorizontalVel:Lerp(
+        Vector3.new(rawVelocity.X, 0, rawVelocity.Z), 0.4
+    )
+    data.SmoothedVerticalVel = data.SmoothedVerticalVel +
+        (rawVelocity.Y - data.SmoothedVerticalVel) * 0.5
 
-    if #data.VelocityHistory > 6 then
-        table.remove(data.VelocityHistory, 1)
-    end
-
-    -- Smooth horizontal and vertical separately
-    local horizontalVel = Vector3.new(rawVelocity.X, 0, rawVelocity.Z)
-    data.SmoothedHorizontalVel = data.SmoothedHorizontalVel:Lerp(horizontalVel, 0.4)
-    data.SmoothedVerticalVel = data.SmoothedVerticalVel + (rawVelocity.Y - data.SmoothedVerticalVel) * 0.5
-
-    -- Jump detection
     local isOnGround = humanoid.FloorMaterial ~= Enum.Material.Air
-
     if not isOnGround and not data.IsAirborne then
         data.IsAirborne = true
         data.JumpStartTime = currentTime
@@ -126,52 +111,40 @@ local function UpdateData(player, character)
     elseif isOnGround and data.IsAirborne then
         data.IsAirborne = false
         data.JumpStartTime = nil
-        data.JumpInitialVerticalVel = 0
     end
 
     data.LastRawVelocity = rawVelocity
-
     return data
 end
 
---// Jump Physics Prediction
-
-local function PredictJumpPosition(data, currentPos, timeAhead)
+local function PredictJumpPos(data, currentPos, timeAhead)
     if not data.IsAirborne then return nil end
-
     local vy = data.SmoothedVerticalVel
-    local predictedY = currentPos.Y + (vy * timeAhead) - (0.5 * GRAVITY * timeAhead * timeAhead)
-
-    local hvel = data.SmoothedHorizontalVel
-    local predictedX = currentPos.X + hvel.X * timeAhead
-    local predictedZ = currentPos.Z + hvel.Z * timeAhead
-
-    return Vector3.new(predictedX, predictedY, predictedZ)
+    return Vector3.new(
+        currentPos.X + data.SmoothedHorizontalVel.X * timeAhead,
+        currentPos.Y + (vy * timeAhead) - (0.5 * GRAVITY * timeAhead * timeAhead),
+        currentPos.Z + data.SmoothedHorizontalVel.Z * timeAhead
+    )
 end
 
---// Full Prediction
-
 local function PredictPosition(player, character, currentPos, shooterPos)
-    if not Settings.PredictionEnabled then
-        return currentPos
-    end
+    if not Settings.PredictionEnabled then return currentPos end
 
     local data = UpdateData(player, character)
-    local distance = (currentPos - shooterPos).Magnitude
-    local timeToTarget = distance / Settings.ProjectileSpeed
-
     local predictedPos = currentPos
 
     for _ = 1, 4 do
-        local iterDist = (predictedPos - shooterPos).Magnitude
-        timeToTarget = iterDist / Settings.ProjectileSpeed
+        local dist = (predictedPos - shooterPos).Magnitude
+        local timeToTarget = dist / Settings.ProjectileSpeed
 
         if data.IsAirborne then
-            local jumpPred = PredictJumpPosition(data, currentPos, timeToTarget)
-
+            local jumpPred = PredictJumpPos(data, currentPos, timeToTarget)
             if jumpPred then
-                local velPred = currentPos + (data.SmoothedHorizontalVel * timeToTarget * Settings.PredictionStrength)
-                velPred = Vector3.new(velPred.X, jumpPred.Y, velPred.Z)
+                local velPred = Vector3.new(
+                    currentPos.X + data.SmoothedHorizontalVel.X * timeToTarget * Settings.PredictionStrength,
+                    jumpPred.Y,
+                    currentPos.Z + data.SmoothedHorizontalVel.Z * timeToTarget * Settings.PredictionStrength
+                )
                 predictedPos = jumpPred:Lerp(velPred, 0.15)
             end
         else
@@ -183,30 +156,44 @@ local function PredictPosition(player, character, currentPos, shooterPos)
     return predictedPos
 end
 
---// Get Closest Target to Camera Look Direction
--- For silent aim we dont use FOV circle
--- Instead we find whoever is closest to where the camera is looking
--- This feels natural on mobile since you aim by moving the camera
+--// FOV Check
+-- Checks if a target is inside the FOV circle on screen
 
-local function GetClosestTarget()
+local function IsInFOV(worldPosition)
+    local screenPos, onScreen = Camera:WorldToViewportPoint(worldPosition)
+    if not onScreen then return false, 0 end
+
+    local screenCenter = Vector2.new(
+        Camera.ViewportSize.X / 2,
+        Camera.ViewportSize.Y / 2
+    )
+
+    local targetScreen = Vector2.new(screenPos.X, screenPos.Y)
+    local distance = (targetScreen - screenCenter).Magnitude
+
+    return distance <= Settings.FOVRadius, distance
+end
+
+--// Get Best Target Inside FOV
+-- Finds the player closest to center of screen inside FOV
+
+local function GetTargetInFOV()
     local bestTarget = nil
-    local bestDot = -1  -- dot product, higher = more centered in view
-
-    local cameraLook = Camera.CFrame.LookVector
+    local bestDistance = math.huge
 
     for _, player in ipairs(Players:GetPlayers()) do
         if player == LocalPlayer then continue end
-        if not player.Character then continue end
 
         local character = player.Character
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        local rootPart = character:FindFirstChild("HumanoidRootPart")
-        local lockPart = character:FindFirstChild(Settings.LockPart)
+        if not character then continue end
 
-        if not humanoid or not rootPart or not lockPart then continue end
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        local lockPart = character:FindFirstChild(Settings.LockPart)
+        local rootPart = character:FindFirstChild("HumanoidRootPart")
+
+        if not humanoid or not lockPart or not rootPart then continue end
         if Settings.AliveCheck and humanoid.Health <= 0 then continue end
 
-        -- Team check
         if Settings.TeamCheck then
             local ok, same = pcall(function()
                 return player.Team == LocalPlayer.Team
@@ -214,16 +201,13 @@ local function GetClosestTarget()
             if ok and same then continue end
         end
 
-        local targetPos = lockPart.Position
         local shooterChar = LocalPlayer.Character
         local shooterRoot = shooterChar and shooterChar:FindFirstChild("HumanoidRootPart")
         local shooterPos = shooterRoot and shooterRoot.Position or Camera.CFrame.Position
 
-        -- Distance check
-        local dist = (targetPos - shooterPos).Magnitude
-        if dist > Settings.MaxDistance then continue end
+        local dist3D = (lockPart.Position - shooterPos).Magnitude
+        if dist3D > Settings.MaxDistance then continue end
 
-        -- Wall check
         if Settings.WallCheck then
             local blacklist = {}
             if shooterChar then
@@ -234,20 +218,19 @@ local function GetClosestTarget()
             for _, v in ipairs(character:GetDescendants()) do
                 table.insert(blacklist, v)
             end
-            local ok, obscured = pcall(function()
-                return Camera:GetPartsObscuringTarget({targetPos}, blacklist)
+            local ok, parts = pcall(function()
+                return Camera:GetPartsObscuringTarget({lockPart.Position}, blacklist)
             end)
-            if ok and #obscured > 0 then continue end
+            if ok and #parts > 0 then continue end
         end
 
-        -- Calculate how centered this player is in the camera view
-        -- using dot product of camera look direction and direction to target
-        local dirToTarget = (targetPos - Camera.CFrame.Position).Unit
-        local dot = cameraLook:Dot(dirToTarget)
+        -- Get predicted position for FOV check
+        local predictedPos = PredictPosition(player, character, lockPart.Position, shooterPos)
 
-        -- Only consider targets in front of camera
-        if dot > bestDot and dot > 0.7 then
-            bestDot = dot
+        local inFOV, screenDist = IsInFOV(predictedPos)
+
+        if inFOV and screenDist < bestDistance then
+            bestDistance = screenDist
             bestTarget = player
         end
     end
@@ -255,139 +238,83 @@ local function GetClosestTarget()
     return bestTarget
 end
 
---// Silent Aim Core
--- Hooks into the Camera CFrame so that when a bullet is fired
--- it silently redirects toward the target without moving the screen
+--// Silent Aim Hook
+-- When player fires, if a target is in FOV,
+-- silently move camera to target for 1 frame
+-- so bullet hits them even if the player missed
 
-local function ApplySilentAim()
-    if not Settings.Enabled then return end
+local CurrentTarget = nil
+local IsLocked = false
 
-    local target = GetClosestTarget()
-    if not target then return end
+local function HookTool(tool)
+    if not tool then return end
 
-    local character = target.Character
-    if not character then return end
-
-    local lockPart = character:FindFirstChild(Settings.LockPart)
-    if not lockPart then return end
-
-    local shooterChar = LocalPlayer.Character
-    local shooterRoot = shooterChar and shooterChar:FindFirstChild("HumanoidRootPart")
-    local shooterPos = shooterRoot and shooterRoot.Position or Camera.CFrame.Position
-
-    -- Get predicted position
-    local predictedPos = PredictPosition(
-        target,
-        character,
-        lockPart.Position,
-        shooterPos
-    )
-
-    return predictedPos
-end
-
---// Hook into game bullet system
--- This is the actual silent aim hook
--- It intercepts the camera CFrame only at the moment of firing
--- so the visual aim doesnt move but bullets still hit
-
-local IsFiring = false
-local OriginalCFrame = nil
-
---// Mobile Touch Detection
--- Detects when the player fires (taps shoot button)
--- Works by watching for rapid touch events which indicate a tap on a button
-
-local TouchConnections = {}
-
-local function SetupMobileSilentAim()
-
-    -- Method 1: Hook via RunService
-    -- Every frame, if firing is detected, redirect bullet CFrame
-
-    local SilentAimConnection = RunService.RenderStepped:Connect(function()
+    local conn = tool.Activated:Connect(function()
         if not Settings.Enabled then return end
 
-        -- Continuously update player data for all nearby players
-        -- so prediction is ready when we need it
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player == LocalPlayer then continue end
-            if not player.Character then continue end
+        -- Find target in FOV at moment of firing
+        local target = GetTargetInFOV()
+        if not target then return end
 
-            local char = player.Character
-            local root = char:FindFirstChild("HumanoidRootPart")
-            if root then
-                pcall(function()
-                    UpdateData(player, char)
-                end)
-            end
-        end
+        local character = target.Character
+        if not character then return end
+
+        local lockPart = character:FindFirstChild(Settings.LockPart)
+        if not lockPart then return end
+
+        local shooterChar = LocalPlayer.Character
+        local shooterRoot = shooterChar and shooterChar:FindFirstChild("HumanoidRootPart")
+        local shooterPos = shooterRoot and shooterRoot.Position or Camera.CFrame.Position
+
+        -- Get predicted aim position
+        local aimPos = PredictPosition(
+            target,
+            character,
+            lockPart.Position,
+            shooterPos
+        )
+
+        -- Save real camera CFrame
+        local realCFrame = Camera.CFrame
+
+        -- Silently snap camera to target
+        -- This redirects bullet trajectory without player seeing it
+        Camera.CFrame = CFrame.new(Camera.CFrame.Position, aimPos)
+
+        -- Restore camera next frame
+        task.defer(function()
+            Camera.CFrame = realCFrame
+        end)
     end)
 
-    -- Method 2: Hook the Tool firing
-    -- When LocalPlayer fires a tool, we temporarily redirect camera
+    table.insert(Connections, conn)
+end
 
-    local function HookTool(tool)
-        if not tool then return end
+--// Setup
 
-        -- Look for RemoteEvent that handles shooting
-        -- Most games fire a remote when shooting
-        for _, child in ipairs(tool:GetDescendants()) do
-            if child:IsA("RemoteEvent") or child:IsA("RemoteFunction") then
-                -- Hook handled below via metatable
-            end
-        end
-
-        -- Hook tool activation (works for most Roblox guns)
-        local activateConn = tool.Activated:Connect(function()
-            if not Settings.Enabled then return end
-
-            local predictedPos = ApplySilentAim()
-            if not predictedPos then return end
-
-            -- Store original camera CFrame
-            local originalCFrame = Camera.CFrame
-
-            -- Silently redirect camera toward predicted target
-            -- This happens faster than a frame so its invisible to the player
-            Camera.CFrame = CFrame.new(Camera.CFrame.Position, predictedPos)
-
-            -- Restore on next frame so screen doesnt move
-            task.defer(function()
-                -- Small delay to let bullet raycast happen first
-                Camera.CFrame = originalCFrame
-            end)
-        end)
-
-        table.insert(TouchConnections, activateConn)
-    end
-
-    -- Hook current tools
+local function Setup()
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
 
+    -- Hook existing tools
     for _, item in ipairs(character:GetChildren()) do
         if item:IsA("Tool") then
             HookTool(item)
         end
     end
 
-    -- Hook future tools when equipped
-    local equippedConn = character.ChildAdded:Connect(function(child)
+    -- Hook new tools
+    local addedConn = character.ChildAdded:Connect(function(child)
         if child:IsA("Tool") then
-            task.wait(0.1) -- small wait for tool to fully load
+            task.wait(0.05)
             HookTool(child)
         end
     end)
 
-    -- Re-hook on character respawn
-    LocalPlayer.CharacterAdded:Connect(function(newChar)
-        -- Clean old connections
-        for _, conn in ipairs(TouchConnections) do
-            pcall(function() conn:Disconnect() end)
-        end
-        TouchConnections = {}
+    table.insert(Connections, addedConn)
 
-        task.wait(1) -- wait for character to fully load
+    -- On respawn
+    LocalPlayer.CharacterAdded:Connect(function(newChar)
+        task.wait(1)
 
         for _, item in ipairs(newChar:GetChildren()) do
             if item:IsA("Tool") then
@@ -397,22 +324,63 @@ local function SetupMobileSilentAim()
 
         newChar.ChildAdded:Connect(function(child)
             if child:IsA("Tool") then
-                task.wait(0.1)
+                task.wait(0.05)
                 HookTool(child)
             end
         end)
     end)
 
-    table.insert(TouchConnections, equippedConn)
-    table.insert(TouchConnections, SilentAimConnection)
+    -- Main render loop
+    -- Updates FOV circle position and tracks targets
+    local renderConn = RunService.RenderStepped:Connect(function()
+        -- Move FOV circle to center of screen
+        local center = Vector2.new(
+            Camera.ViewportSize.X / 2,
+            Camera.ViewportSize.Y / 2
+        )
 
-    print("[SilentAim] Loaded - Mobile Mode")
+        FOVCircle.Position = center
+        FOVCircleLocked.Position = center
+        FOVCircle.Radius = Settings.FOVRadius
+        FOVCircleLocked.Radius = Settings.FOVRadius
+
+        if not Settings.Enabled then
+            FOVCircle.Visible = false
+            FOVCircleLocked.Visible = false
+            return
+        end
+
+        -- Update all player data for smooth prediction
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player == LocalPlayer then continue end
+            if not player.Character then continue end
+            pcall(function()
+                UpdateData(player, player.Character)
+            end)
+        end
+
+        -- Check if any target is in FOV right now
+        local target = GetTargetInFOV()
+        CurrentTarget = target
+        IsLocked = target ~= nil
+
+        -- Show red circle when locked, white when not
+        if IsLocked then
+            FOVCircle.Visible = false
+            FOVCircleLocked.Visible = true
+        else
+            FOVCircle.Visible = true
+            FOVCircleLocked.Visible = false
+        end
+    end)
+
+    table.insert(Connections, renderConn)
 end
 
 --// Player cleanup
 
 Players.PlayerRemoving:Connect(function(player)
-    CleanData(player)
+    PlayerData[tostring(player.UserId)] = nil
 end)
 
 --// Public API
@@ -421,11 +389,17 @@ local SilentAim = {}
 
 function SilentAim:Toggle()
     Settings.Enabled = not Settings.Enabled
-    print("[SilentAim] " .. (Settings.Enabled and "Enabled" or "Disabled"))
+    print("[SilentAim] " .. (Settings.Enabled and "ON" or "OFF"))
+end
+
+function SilentAim:SetFOV(radius)
+    Settings.FOVRadius = radius
+    FOVCircle.Radius = radius
+    FOVCircleLocked.Radius = radius
 end
 
 function SilentAim:SetLockPart(part)
-    -- "Head", "HumanoidRootPart", "Torso", "UpperTorso"
+    -- "Head" / "HumanoidRootPart" / "UpperTorso"
     Settings.LockPart = part
 end
 
@@ -449,20 +423,33 @@ function SilentAim:SetWallCheck(bool)
     Settings.WallCheck = bool
 end
 
+function SilentAim:SetFOVColor(r, g, b)
+    FOVCircle.Color = Color3.fromRGB(r, g, b)
+end
+
+function SilentAim:SetLockedColor(r, g, b)
+    FOVCircleLocked.Color = Color3.fromRGB(r, g, b)
+end
+
 function SilentAim:Exit()
     Settings.Enabled = false
-    for _, conn in ipairs(TouchConnections) do
+    FOVCircle:Remove()
+    FOVCircleLocked:Remove()
+    for _, conn in ipairs(Connections) do
         pcall(function() conn:Disconnect() end)
     end
-    TouchConnections = {}
+    Connections = {}
     PlayerData = {}
+    getgenv().SilentAim = nil
     print("[SilentAim] Unloaded")
 end
 
 --// Start
 
-SetupMobileSilentAim()
+Setup()
 
 getgenv().SilentAim = SilentAim
+
+print("[SilentAim] Loaded")
 
 return SilentAim
